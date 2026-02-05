@@ -1,0 +1,595 @@
+library(tidyverse) 
+library(colorBlindness) # check plot colors
+library(knitr)
+library(survival)
+library(Rcpp)
+#install.packages("survminer")
+library(survminer) 
+#install.packages("googlesheets4")
+library(googlesheets4) # read google sheets directly in R 
+#install.packages("gt")
+library(gt) # create nice tables for export
+#install.packages("ggpattern")
+library(ggpattern) # add a pattern layer to the ggplots
+library(ggrepel)
+library(scales)
+library(broom)
+#install.packages("scatterpie")
+library(scatterpie)
+
+library(patchwork)
+
+
+# load the data 
+
+raw_data_mos <- read_sheet("https://docs.google.com/spreadsheets/d/13b5AAbwYPCG-QCQWDjTqA9c3WA6IuLp9d23Dy9aQjnw/edit?gid=740582035#gid=740582035",  # import using google link
+                       col_types = "c", # force to read all columns as characters to avoid confusion
+                       col_names = TRUE) 
+# make data R friendly
+
+
+clean_data_mos <- raw_data_mos %>% #rename all columns 
+  setNames(c("injection_date", "dissection_date", "parasite_line", "hpi", "mos_no_dis", "count_mean",
+             "volume_factor", "dilution_factor", "volume", "replicate", "mgs_age", "tissue", "inj_spz_no", "inj_mos_no")) %>% 
+  mutate(across(-c(injection_date|dissection_date|parasite_line|tissue), ~ str_replace_all(.,",","."))) %>% # substitute "," with "." 
+  mutate(across(-c(injection_date|dissection_date|parasite_line|tissue), as.numeric)) # convert numbers into numeric values "doubles"
+
+# calculate final numbers
+
+mos_inj_data <- clean_data_mos %>% #add final values 
+  mutate(sporozoite_count = count_mean * volume_factor * volume * dilution_factor) %>% # calculate the final sporozoite count (total)
+  mutate(sporozoite_count_mos = sporozoite_count / mos_no_dis) %>% # calculate ratio of injected sporozoites that made it into the mosquito (SG or HL) 
+  mutate(replicate_id = group_indices(., injection_date, dissection_date))%>% 
+  mutate(perc = (sporozoite_count_mos / inj_spz_no) * 100)#  sporozoite number per mosquito
+
+# modify data frame for further plots, exports etc. 
+
+inj_summary <- mos_inj_data %>% # generate a dataframe with only the mean values from my counting replicates
+  
+# technical replicate calcs 
+  group_by(injection_date, dissection_date, parasite_line, hpi, tissue, inj_spz_no, mos_no_dis) %>% # group the technical replicates together
+  summarise(
+    n_reps = n(), # the number of replicates included
+    mean_spz_count = mean(sporozoite_count, na.rm = TRUE), # calculate the mean of total number of sporozoites (technical)
+    sd_spz_count = sd(sporozoite_count, na.rm = TRUE), # standard deviation for the total sporozoite number (technical)
+    mean_spz_mos = mean(sporozoite_count_mos, na.rm = TRUE), # calculate the mean of sporozoites per mosquitoes 
+    sd_spz_mos = sd(sporozoite_count_mos, na.rm = TRUE), # standard deviation for the sporozoite number per mosquito
+    .groups = "drop" # ungroup all 
+  ) %>%
+  mutate(inj_spz_no_num = as.numeric(inj_spz_no)) %>% 
+  mutate(perc = (mean_spz_mos / inj_spz_no_num) * 100, # calculate ratio of injected sporozoites that made it into the mosquito (SG or HL) 
+         perc_sd = (sd_spz_mos / inj_spz_no_num) * 100) %>% 
+    
+# add replicate IDs for matching mosquitoes
+  group_by(injection_date, dissection_date) %>% 
+  mutate(replicate_id = cur_group_id()) %>% # match data points from same mosquito batch (SG and HL)
+  mutate(replicate_id = as.factor(replicate_id)) %>% 
+  ungroup() %>% 
+  
+# gruop biological replicates together ()
+  group_by(injection_date, parasite_line) %>% 
+  mutate(biorep_id =as.factor(cur_group_id())) %>% # label the replicates
+  ungroup() %>% 
+  # fix values for plots 
+  
+  mutate(inj_spz_no = as.character(inj_spz_no), # to have a discrete category for the inj. sporozoite number and hpi
+         hpi = as.character(hpi), #convert to character (better for the kind of plots I make)
+         row_id = row_number())
+
+
+
+  bio_rep_df <- inj_summary %>% 
+    
+    group_by(parasite_line, tissue) %>%  
+    summarise(
+      n_bio = n(), # number of biological replicates
+      # sporozoites per mosquito (absoulute count)
+      
+      # total mosquitoes dissected across replicates (this is what you want)
+      total_mos_dis = sum(mos_no_dis, na.rm = TRUE),
+      
+      mean_spz_mos_bio = mean(mean_spz_mos), 
+      var_bio = ifelse(n_bio > 1, var(mean_spz_mos), 0), # variance of biological reps, for rep_no = 1 use 0 
+      mean_tech_var = mean(replace(sd_spz_mos^2, is.na(sd_spz_mos^2), 0)), # calculate the mean of the technical sd (for n > 1, else write 0)
+      mean_n_reps = mean(n_reps), # calculate the mean of the technical reps as its not always the same
+      combined_var = var_bio + mean_tech_var / mean_n_reps, # calculate the combined variance using the law of total variance
+      combined_sd = sqrt(combined_var), # calculate sd from this 
+      
+      # percentage (normalized for injected mosquitos) more useful I think
+      mean_perc_bio = mean(perc), 
+      var_perc_bio = ifelse(n_bio > 1, var(perc), 0), #see above
+      mean_tech_var_perc = mean(replace((sd_spz_mos / inj_spz_no_num * 100)^2, is.na(sd_spz_mos), 0)),
+      combined_var_perc = var_perc_bio + mean_tech_var_perc / mean_n_reps,
+      combined_sd_perc = sqrt(combined_var_perc)
+    ) %>% 
+    ungroup()
+  
+  
+  inj_mos_df <- mos_inj_data %>% 
+    select(mos_no_dis, inj_mos_no, dissection_date, injection_date) %>% 
+    unique()
+  
+  
+# join the 2 dfs together to have all info in one 
+inj_summary_compl <- inj_summary %>% 
+  left_join(bio_rep_df, by = c("parasite_line", "tissue")) %>% 
+  left_join(inj_mos_df, by = c("mos_no_dis", "dissection_date", "injection_date")) %>% 
+  mutate(surv_rate = (mos_no_dis/inj_mos_no)* 100,
+         dead_rate = (100 - surv_rate)) 
+
+
+# test significance for paired datapoints (24h vs 48h) with Wilcoxon signed-rank test 
+# sample size very small but still
+
+# Subset relevant columns
+paired_df <- inj_summary_compl %>%
+  select(biorep_id, tissue, hpi, perc) %>%
+  pivot_wider(
+    names_from = hpi,
+    values_from = perc
+  ) %>%
+  rename(hpi_24 = `24`, hpi_48 = `48`) %>%
+  filter(!is.na(hpi_24) & !is.na(hpi_48))
+
+
+
+# Wilcoxon test per tissue
+paired_wilcox <- wilcox.test(paired_df$hpi_24, paired_df$hpi_48, paired = TRUE)
+
+p_paired_timepoints <- paired_wilcox$p.value
+
+
+
+library(broom)
+library(purrr)
+
+results_paired_wilcox <- paired_df %>%
+  group_by(tissue) %>%
+  summarise(
+    wilcox_test = list(wilcox.test(hpi_24, hpi_48, paired = TRUE)),
+    .groups = "drop"
+  ) %>%
+  mutate(tidy_result = map(wilcox_test, broom::tidy)) %>%
+  unnest(tidy_result) %>%
+  select(tissue, statistic, p.value, method)
+
+
+
+# test mean values for significance (Wilcoxon rank sum test/ Mann-Whitney-U):
+# no normal distribution
+# small sample size 
+# variances differ
+# replicates are indipendent
+
+
+bio_test_df <- bio_rep_df %>%
+  select(parasite_line, tissue, mean_perc_bio)
+
+between_line_results <- bio_test_df %>%
+  group_by(tissue) %>%
+  summarise(
+    wilcox_test = list(wilcox.test(mean_perc_bio ~ parasite_line)),
+    .groups = "drop"
+  ) %>%
+  mutate(tidy = map(wilcox_test, tidy)) %>%
+  unnest(tidy) %>%
+  select(tissue, statistic, p.value, method)
+
+
+# survival of mosquitoes
+
+ggplot(inj_summary_compl %>%
+         filter (tissue == "salivary"),
+       aes(x = replicate_id, y = surv_rate)) +
+  geom_col(fill = "blue4")+
+  facet_wrap(~ hpi, scales = "free_x") +
+  labs(
+    y = "% survival",
+    x = "replicate"
+  ) +
+  scale_y_continuous(breaks = c(0, 25, 50, 75, 100),
+                     labels = c(0, 25, 50, 75, 100))+
+  geom_text( 
+            aes(x = as_factor(replicate_id),
+        y = 110, 
+        label = paste0(mos_no_dis, "/",inj_mos_no)),
+    color = "grey30",
+    size = 4)
+  # +
+  #theme_bw(base_size = 20)
+
+
+
+inj_plot <- inj_summary_compl %>%
+  filter(tissue == "salivary") %>%
+  mutate(
+    survived = surv_rate,
+    dead     = 100 - surv_rate
+  ) %>%
+  # convert to long so one geom_col stacks them
+  pivot_longer(cols = c(survived, dead),
+               names_to = "status",
+               values_to = "pct") %>%
+  # ensure dead is plotted below survived
+  mutate(status = factor(status, levels = c("dead", "survived")))
+
+ggplot(inj_plot, aes(x = as.factor(replicate_id), y = pct, fill = status)) +
+  geom_col(width = 0.8) +                        # one geom_col -> stacking happens
+  facet_wrap(~ hpi, scales = "free_x") +
+  # label above bars, calculated from the original dataframe (one label row per replicate)
+  geom_text(
+    data = inj_plot %>% distinct(replicate_id, hpi, mos_no_dis, inj_mos_no),
+    aes(x = as.factor(replicate_id),
+        y = 105,
+        label = paste0(mos_no_dis, "/", inj_mos_no)),
+    inherit.aes = FALSE,
+    color = "grey30",
+    size = 4
+  ) +
+  scale_fill_manual(
+    values = c("survived" = "blue4", "dead" = "#a9d0f3"),
+    labels = c("survived" = "Survived", "dead" = "Died")
+  ) +
+  coord_cartesian(ylim = c(0, 110)) +
+  labs(x = "Replicate", y = "% mosquitoes", fill = "") +
+  theme_bw(base_size = 20)
+
+
+# export data as a nice table
+
+# fix data for table 
+
+################
+inj_summary_clean <- inj_summary %>%  
+  mutate(inj_spz_no = as.numeric(inj_spz_no), # numeric value for table
+         tissue = case_when(
+           tissue == "salivary" ~ "salivary gland", # fix names 
+           tissue == "hemolymph" ~ "hemolymph",
+           TRUE ~ NA_character_
+         )) %>% 
+  arrange( # sort columns 
+    parasite_line,
+    tissue,
+    hpi,
+    desc(mean_spz_mos)
+  ) %>% 
+  select("hours post injection" = "hpi", # select only what I want to export 
+         "parasite line" = "parasite_line", # and fix column names at the same time
+         "total sporozoites" = "mean_spz_count",
+         "sporozoites/mosquito" = "mean_spz_mos",
+         "injected sporozoites" = "inj_spz_no", 
+         "tech. replicates" = "n_reps",
+         "mosquitoes" = "mos_no_dis",
+         "percentage" = "perc",
+         "tissue") 
+
+tab <- gt(inj_summary_clean) %>% # generate table in gt format 
+  fmt_number(columns = c("total sporozoites", "sporozoites/mosquito", "percentage"), decimals = 2, use_seps = F) %>%  # define how to show the numbers
+  fmt_number(columns = "injected sporozoites", decimals = 0, use_seps = F) %>% 
+  tab_header(title = "Mosquito injection results") %>%  # add title 
+  opt_table_font(font = "Lato") %>% # change font
+  tab_style( # style properties
+    style = cell_text(weight = "bold"),
+    locations = cells_column_labels(everything())
+  ) %>%
+  tab_options( # other style things
+    table.font.size = px(14),
+    data_row.padding = px(6),
+    heading.align = "center"
+  )
+
+# export table as pdf, docx and png
+
+gtsave(tab, "D:/Documents/UNI/HIWI KEVIN/R_results/mosquito_injection_results.pdf")
+#gtsave(tab, "D:/Documents/UNI/HIWI KEVIN/R_results/mosquito_injection_results.docx")
+gtsave(tab, "D:/Documents/UNI/HIWI KEVIN/R_results/mosquito_injection_results.png")
+ #table export
+write.csv2(inj_summary_clean, file = "D:/Documents/UNI/HIWI KEVIN/R_results/mosquito_injection_results.csv", row.names = F)
+
+########## plots #########
+
+# plot connected days 
+
+# only the datapoints
+matched_time_p <- ggplot(inj_summary, 
+       aes(x = hpi, y = perc)) +
+  geom_line(aes(group = biorep_id), 
+            color = "grey70",
+            size = 1) +
+  geom_point(aes(color = parasite_line), size = 4, alpha = 0.5) +
+  geom_point(aes(color = parasite_line), size = 2) +
+  facet_wrap(~tissue, scales =  "free",
+             labeller = as_labeller(c("hemolymph" = "hemolymph dissected",
+                                    "salivary" = "salivary gland dissected"))) +
+  labs(x = "hours post injection",
+       y ="% of injected sporozoites",
+       color = "parasite line")+
+  scale_color_manual(values = c("#331EA6", "#E6AE06")) +
+  
+  theme_bw(base_size = 20) 
+
+# add errorbars
+matched_time_p_er <- matched_time_p +
+  geom_errorbar(aes(ymin = perc - perc_sd,
+                    ymax = perc + perc_sd, 
+                    color = parasite_line ),
+                width = 0.05) +
+  scale_color_manual(values = c("#331EA6", "#E6AE06")) 
+
+#add single mosquito numbers
+matched_time_p_er_no <- matched_time_p_er +
+  geom_text_repel(aes(label = mos_no_dis),     
+            color = "grey50",              
+            size = 5,                     
+            hjust = -3,
+            show.legend = FALSE)          
+  
+matched_time_p_er_no2 <- matched_time_p +
+  geom_text_repel(aes(label = mos_no_dis),     
+                  color = "grey50",              
+                  size = 5,                     
+                  hjust = -3,
+                  show.legend = FALSE)          
+
+
+
+# plot mean percentages (tissue, parasite line) as bar plot 
+
+# generate dataframe with mean values (take together all experiments of same parasite line and tissue)
+
+pd <- position_dodge(preserve = "single",
+                      width = 0.9)
+mean_plot <- ggplot(inj_summary_compl %>% 
+         select(tissue, parasite_line, mean_perc_bio, combined_sd_perc, n_bio, total_mos_dis) %>% 
+         unique(), aes( 
+  x = tissue,
+  y = mean_perc_bio,
+  fill = parasite_line)) +
+  geom_col(
+    position = pd,
+    width = 0.5,
+    alpha = 0.5) +
+  
+  scale_fill_manual(
+    values = c(
+      "PbANKA" ="#331EA6",
+      "SERA5(-)" =  "#E6AE06"
+    )) +
+  facet_wrap( ~ tissue, scales ="free",
+              labeller =as_labeller(c("hemolymph" = "hemolymph",
+                                      "salivary" = "salivary glands"))) +
+  
+  geom_errorbar(aes(ymin = mean_perc_bio - combined_sd_perc,
+                    ymax = mean_perc_bio + combined_sd_perc,
+                    color = parasite_line),
+                position = pd,
+                width = 0.1)+
+  geom_text(aes(x = tissue, y = 0, vjust=1, label = paste0("n = ", n_bio)), 
+                  position = pd) +
+  geom_text(data = inj_summary_compl %>% 
+              select(tissue, parasite_line, mean_perc_bio, combined_sd_perc, n_bio, total_mos_dis) %>% 
+              unique() %>% 
+              filter(tissue != "hemolymph"),aes(x = tissue, y = (mean_perc_bio + combined_sd_perc)+0.5, vjust=1, label = paste0(total_mos_dis," mosquitoes")), 
+            position = pd, 
+            size = 4)+
+  geom_text(data = inj_summary_compl %>% 
+              select(tissue, parasite_line, mean_perc_bio, combined_sd_perc, n_bio, total_mos_dis) %>% 
+              unique() %>% 
+              filter(tissue == "hemolymph"),
+              aes(x = tissue, y = (mean_perc_bio + combined_sd_perc)+3, vjust=1, label = paste0(total_mos_dis," mosquitoes")), 
+            position = pd, 
+            size = 4)+
+  scale_color_manual(
+    values = c(
+      "PbANKA" ="#331EA6",
+      "SERA5(-)" =  "#E6AE06"
+    ),
+    guide = "none") +
+  scale_y_continuous(expand = 0.05)+
+ scale_x_discrete(labels = c(
+  "hemolymph" = "",
+  "salivary" = ""
+ )) +
+  labs(
+    x = "",
+    y = "% of injected sporozoites",
+    fill = "parasite line"
+  ) +
+  coord_cartesian(ylim = c(0, NA)) +
+  theme_bw(base_size = 20)  
+
+
+#################################
+
+
+#################################
+
+
+
+# plot percentages 
+
+####
+reps <-
+  ggplot(inj_summary_compl, aes(x = as.factor(replicate_id), y = perc, fill = parasite_line)) +
+  
+  # Bars per replicate
+  geom_col(width = 0.5, alpha = 0.5) +
+  
+  # Smaller boxplots on top of bars
+  geom_boxplot(
+    data = mos_inj_data,
+    aes(x = as.factor(replicate_id), y = perc, fill = parasite_line),
+    width = 0.2,       # smaller width
+    alpha = 0.2,       # transparent
+    outlier.shape = NA  # hide outliers since we’ll plot them as points
+  ) +
+  
+  # Jittered points to show individual replicates
+  geom_jitter(
+    data = mos_inj_data,
+    aes(x = as.factor(replicate_id), y = perc, color = parasite_line),
+    width = 0.1,
+    size = 2,
+    alpha = 0.8,
+    inherit.aes = FALSE
+  ) +
+  
+  geom_text(
+    data = inj_summary_compl,
+        aes(x = as_factor(replicate_id),
+            y = case_when(
+              tissue == "hemolymph" ~ 38,
+              tissue == "salivary" ~ 9), 
+            label = paste0(mos_no_dis, "/",inj_mos_no)),
+        color = "grey30",
+        size = 4
+      ) +
+  
+  # Facet by tissue if needed
+  facet_wrap(~ tissue, scales = "free",
+             labeller = as_labeller(c("hemolymph" = "hemolymph dissected",
+                                      "salivary" = "salivary glands dissected"))) +
+  
+  labs(
+    x = "Replicate",
+    y = "% of injected sporozoites",
+    fill = "parasite line",
+    color = "parasite line"
+  ) +
+  
+  scale_fill_manual(
+    values = c("#331EA6", "#E6AE06"),
+    labels = c("PbANKA", "SERA5(-)")
+  ) +
+  scale_color_manual(
+    values = c("#331EA6", "#E6AE06"),
+    labels = c("PbANKA", "SERA5(-)")
+  ) +
+  
+  theme_bw(base_size = 20)
+
+hpi_pl <- ggplot(inj_summary,
+              , aes(x = as.factor(replicate_id), y = 1, label = hpi))+
+  facet_wrap(~ tissue, scales = "free")+
+  geom_text( aes(x = as.factor(replicate_id), y = 1, label = hpi),
+             size = 4, show.legend = FALSE) +
+  labs(x = "",
+       y = "hpi")+
+  theme_void(base_size = 20) +
+  theme(
+    plot.margin = margin(t = 0, r = 5, b = 5, l = 5),
+    strip.text = element_blank(),
+    axis.title.y = element_text(size = 12)
+  )
+
+
+
+
+
+
+
+inj <- ggplot(inj_summary %>% 
+                mutate(inj_spz_no = case_when(
+                  inj_spz_no == "10000" ~ "10 000",
+                  inj_spz_no == "1e+05" ~ "100 000"
+                ),
+                label_face  = ifelse(inj_spz_no == "100 000", "bold", "plain"))
+              , aes(x = as.factor(replicate_id), y = 1, label = inj_spz_no))+
+  facet_wrap(~ tissue, scales = "free")+
+  geom_text(aes(fontface = label_face), size = 4, show.legend = FALSE) +
+  labs(x = "",
+       y = "injected MGS")+
+  theme_void(base_size = 20) +
+   theme(
+    plot.margin = margin(t = 0, r = 5, b = 5, l = 5),
+    strip.text = element_blank(),
+    axis.title.y = element_text(size = 12)
+  )
+
+
+ # install.packages("devtools")
+# devtools::install_github("thomasp85/patchwork")
+
+reps /hpi_pl / inj + plot_layout(heights = c(10, 1, 1))
+  
+###############################
+
+###############################
+
+
+######
+inj_summary_perc_mean <- inj_summary_perc_mean %>%
+  mutate(group = paste(tissue, parasite_line, sep = "_"))
+
+ggplot(inj_summary_perc_mean, aes(
+  x = tissue,
+  y = mean_perc,
+  fill = group
+)) +
+  geom_col(
+    position = position_dodge2(preserve = "single", width = 0.9, padding = 0.2),
+    width = 0.5
+  ) +
+  labs(
+    x = "",
+    y = "percentage of injected mosquitoes",
+    fill = "Parasite line"
+  ) +
+  scale_fill_manual(
+    values = c(
+      "hemolymph_PbANKA" = "#331EA6",   # dark blue
+      "hemolymph_SERA5(-)" = "#8478c9", # light blue
+      "salivary_PbANKA" = "#A61E4E",   # dark red
+      "salivary_SERA5(-)" = "#c97894"  # light red
+    ),
+    labels = c(
+      "hemolymph_PbANKA" = "PbANKA",
+      "hemolymph_SERA5(-)" = "SERA5(-)",
+      "salivary_PbANKA" = "PbANKA",
+      "salivary_SERA5(-)" = "SERA5(-)"
+    )
+  ) +
+  theme_bw(base_size = 16)
+
+
+
+
+
+
+
+
+
+
+
+
+
+####
+ggplot(inj_summary_perc_mean, aes(x = parasite_line,
+                                  y = mean_perc,
+                                  fill = tissue)) +
+  geom_bar(
+    stat = "identity",
+    position = position_dodge2(preserve = "single", width = 0.9, padding = 0.2),
+    alpha = 0.3,
+    width = 0.5
+  )+
+  geom_bar(data = inj_summary,
+           aes(x = parasite_line,
+               y = perc,
+               fill = tissue,
+               group = interaction(parasite_line, tissue)), #+  # groups bars by tissue within parasite line
+           stat = "identity",
+           position = position_dodge2(preserve = "single", width = 0.9, padding = 0.1),
+           width = 0.5
+  ) +
+  labs(
+    x = "parasite line",
+    y = "% sporozoites in mosquito",
+    fill = "tissue"
+  ) +
+  scale_fill_manual(values = c("#331EA6", "#A61E4E"),) +
+  theme_bw(base_size = 16)
+
+
+
+
